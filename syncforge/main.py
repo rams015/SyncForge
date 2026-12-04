@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from pathlib import Path
 from hashlib import sha256
 from uuid import uuid4
@@ -7,12 +8,21 @@ import mimetypes
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
+from syncforge.db import apply_migrations
+
 APP_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = APP_DIR / "data" / "objects"
 META_FILE = APP_DIR / "data" / "metadata.json"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="SyncForge API", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    apply_migrations()
+    yield
+
+
+app = FastAPI(title="SyncForge API", version="0.1.0", lifespan=lifespan)
 
 
 def load_metadata() -> list[dict]:
