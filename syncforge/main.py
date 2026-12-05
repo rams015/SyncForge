@@ -1,81 +1,109 @@
 from contextlib import asynccontextmanager
-from pathlib import Path
-from hashlib import sha256
-from uuid import uuid4
-import json
-import mimetypes
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
+from syncforge.config import Settings, get_settings
 from syncforge.db import apply_migrations
-
-APP_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = APP_DIR / "data" / "objects"
-META_FILE = APP_DIR / "data" / "metadata.json"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-
-@asynccontextmanager
-async def lifespan(_: FastAPI):
-    apply_migrations()
-    yield
+from syncforge.paths import InvalidPathError
+from syncforge.routes_sync import router as sync_router
+from syncforge.storage import BlobNotFoundError, BlobStore, InvalidHashError, UploadTooLargeError
+from syncforge.sync_service import (
+    BlobMissingError,
+    NotFoundError,
+    StoreBusyError,
+    VersionConflictError,
+)
 
 
-app = FastAPI(title="SyncForge API", version="0.1.0", lifespan=lifespan)
+def _error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    headers: dict[str, str] | None = None,
+    **extra: object,
+) -> JSONResponse:
+    payload: dict[str, object] = {"code": code, "message": message, **extra}
+    return JSONResponse(status_code=status_code, content={"error": payload}, headers=headers)
 
 
-def load_metadata() -> list[dict]:
-    if not META_FILE.exists():
-        return []
-    return json.loads(META_FILE.read_text(encoding="utf-8"))
+def _register_exception_handlers(app: FastAPI) -> None:
+    @app.exception_handler(VersionConflictError)
+    async def _conflict_handler(_: Request, exc: VersionConflictError) -> JSONResponse:
+        return _error_response(
+            409,
+            "version_conflict",
+            str(exc),
+            path=exc.path,
+            your_base_version=exc.your_base_version,
+            current=exc.current.model_dump() if exc.current is not None else None,
+        )
+
+    @app.exception_handler(BlobMissingError)
+    async def _blob_missing_handler(_: Request, exc: BlobMissingError) -> JSONResponse:
+        return _error_response(422, "blob_missing", str(exc), sha256=exc.sha256)
+
+    @app.exception_handler(InvalidPathError)
+    async def _invalid_path_handler(_: Request, exc: InvalidPathError) -> JSONResponse:
+        return _error_response(400, "invalid_path", str(exc))
+
+    @app.exception_handler(InvalidHashError)
+    async def _invalid_hash_handler(_: Request, exc: InvalidHashError) -> JSONResponse:
+        return _error_response(400, "invalid_hash", str(exc))
+
+    @app.exception_handler(BlobNotFoundError)
+    async def _blob_not_found_handler(_: Request, exc: BlobNotFoundError) -> JSONResponse:
+        return _error_response(404, "blob_not_found", f"Blob not found: {exc}")
+
+    @app.exception_handler(NotFoundError)
+    async def _not_found_handler(_: Request, exc: NotFoundError) -> JSONResponse:
+        return _error_response(404, "not_found", str(exc))
+
+    @app.exception_handler(UploadTooLargeError)
+    async def _too_large_handler(_: Request, exc: UploadTooLargeError) -> JSONResponse:
+        return _error_response(413, "payload_too_large", str(exc))
+
+    @app.exception_handler(StoreBusyError)
+    async def _busy_handler(_: Request, exc: StoreBusyError) -> JSONResponse:
+        return _error_response(503, "busy", str(exc), headers={"Retry-After": "1"})
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+        return _error_response(
+            422,
+            "validation_error",
+            "Request validation failed",
+            details=exc.errors(),
+        )
+
+    @app.exception_handler(HTTPException)
+    async def _http_handler(_: Request, exc: HTTPException) -> JSONResponse:
+        return _error_response(exc.status_code, "http_error", str(exc.detail))
 
 
-def save_metadata(items: list[dict]) -> None:
-    META_FILE.parent.mkdir(parents=True, exist_ok=True)
-    META_FILE.write_text(json.dumps(items, indent=2), encoding="utf-8")
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Create and configure the SyncForge FastAPI application."""
+    resolved_settings = settings or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        apply_migrations(resolved_settings)
+        application.state.settings = resolved_settings
+        application.state.store = BlobStore(resolved_settings)
+        yield
+
+    application = FastAPI(title="SyncForge API", version="0.1.0", lifespan=lifespan)
+    application.state.settings = resolved_settings
+    application.state.store = BlobStore(resolved_settings)
+    _register_exception_handlers(application)
+
+    @application.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok", "service": "syncforge"}
+
+    application.include_router(sync_router)
+    return application
 
 
-@app.get("/health")
-def health():
-    return {"status": "ok", "service": "syncforge"}
-
-
-@app.post("/files", status_code=201)
-async def upload_file(file: UploadFile = File(...)):
-    # Starter implementation buffers one file. Replace with streaming/chunk uploads.
-    content = await file.read()
-    digest = sha256(content).hexdigest()
-    object_path = DATA_DIR / digest
-
-    if not object_path.exists():
-        object_path.write_bytes(content)
-
-    items = load_metadata()
-    file_id = str(uuid4())
-    items.append({
-        "id": file_id,
-        "filename": Path(file.filename or "upload.bin").name,
-        "sha256": digest,
-        "size": len(content),
-        "content_type": file.content_type or mimetypes.guess_type(file.filename or "")[0],
-        "storage_key": digest,
-    })
-    save_metadata(items)
-    return {"id": file_id, "sha256": digest, "size": len(content)}
-
-
-@app.get("/files")
-def list_files():
-    return load_metadata()
-
-
-@app.get("/files/{file_id}")
-def download_file(file_id: str):
-    record = next((x for x in load_metadata() if x["id"] == file_id), None)
-    if not record:
-        raise HTTPException(status_code=404, detail="File not found")
-    path = DATA_DIR / record["storage_key"]
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Stored object missing")
-    return FileResponse(path, filename=record["filename"], media_type=record.get("content_type"))
+app = create_app()
