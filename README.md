@@ -1,52 +1,78 @@
-# SyncForge — Content-Addressed Sync Engine
+![CI](https://github.com/rams015/SyncForge/actions/workflows/ci.yml/badge.svg)
 
-SyncForge is a FastAPI-based content-addressed file synchronization engine backed by SQLite metadata and a deduplicated filesystem blob store.
+# SyncForge — Zero-Knowledge Encrypted Sync Engine
+
+SyncForge is a zero-knowledge, end-to-end encrypted (E2EE) file synchronization engine and CLI built on FastAPI, SQLite, and a deduplicated content-addressed blob store.
 
 ## Overview
 
-SyncForge separates file content from file metadata using **SHA-256 content addressing**. Uploaded payloads are streamed directly to disk, hashed on the fly, and stored under their SHA-256 digest (`blobs/aa/bb/<sha256>`). Identical content is stored only once across all files and versions, and commits reference blobs by hash in a two-phase protocol (upload blob first, then commit metadata).
+SyncForge enforces strict **server blindness**: all chunking, key derivation, and authenticated encryption happen exclusively on the client. The server only ever sees opaque 64-character HMAC `path_id`s and encrypted blobs — it **cannot read file contents, file names, or directory structures**.
+
+For the full cryptographic specification, key hierarchy, wire layouts, and threat model, see [docs/E2EE_DESIGN.md](docs/E2EE_DESIGN.md).
 
 ## Key Features
 
-- **Optimistic Concurrency Control**: Versioned file commits (`base_version`) detect concurrent modifications and return `HTTP 409` (`version_conflict`) with the current server `FileState` so clients can resolve or retry cleanly.
-- **Incremental Sync Protocol**: Clients poll `GET /v1/namespaces/{ns}/head` and pull only deltas via `GET /v1/namespaces/{ns}/changes?since=<seq>`, with tombstone support and `HTTP 410` (`resync_required`) when a cursor falls behind compaction.
-- **Idempotency Keys**: Batch commits accept an `Idempotency-Key` header stored atomically in the same SQLite transaction as the commit effects, enabling safe retries on network failures (`Idempotent-Replay: true`).
-- **Atomic Batch Commits**: `POST /v1/namespaces/{ns}/commit` supports both all-or-nothing `atomic: true` batches (`HTTP 409` `batch_failed` on conflict) and per-item `SAVEPOINT`-isolated batches.
-- **Content-Addressed Deduplication & Self-Healing**: `POST /v1/blobs/missing` identifies blobs missing or size-mismatched on disk so clients only upload what the server lacks.
-- **Fully Tested**: Covered by 59+ `pytest` tests, including multi-threaded concurrency, transaction atomicity/rollback, and seeded model-based tests.
-
-## API Routes
-
-- `GET /health` — Service health check.
-- `PUT /v1/blobs/{sha256}` — Stream-upload a blob, verify its SHA-256 digest (`422` `hash_mismatch`, `413` `payload_too_large`), and record it in `blobs`.
-- `GET /v1/blobs/{sha256}` — Stream-download a blob with `ETag`, `Content-Length`, and `Cache-Control: immutable`.
-- `POST /v1/blobs/missing` — Check a list of SHA-256 hashes and return those missing from the database or blob store.
-- `PUT /v1/namespaces/{ns}/files/{path}` — Commit a single file `put` or `delete` with `base_version` concurrency check.
-- `GET /v1/namespaces/{ns}/files/{path}` — Fetch the current `FileState` (or a specific `?version=N`).
-- `GET /v1/namespaces/{ns}/history/{path}` — List paginated version history (`?limit=&before=`).
-- `POST /v1/namespaces/{ns}/commit` — Batch-commit up to 200 file operations with optional `Idempotency-Key` and `atomic` mode.
-- `GET /v1/namespaces/{ns}/changes` — Fetch incremental latest-state changes (`?since=&limit=`).
-- `GET /v1/namespaces/{ns}/head` — Poll the namespace `head_seq` and `min_valid_seq`.
+- **End-to-End Encryption (E2EE)**: Vault-keyed deterministic encryption using **HKDF-SHA256** subkey derivation and **ChaCha20-Poly1305** AEAD (with HMAC-SHA256 SIV nonces for chunks and `path_id`-bound AAD for manifests), plus Scrypt-wrapped keyfiles.
+- **Content-Addressed Storage**: Deduplication of encrypted chunks across files and versions within a vault, backed by streaming SHA-256 hashing and atomic filesystem writes.
+- **Conflict Resolution**: Optimistic concurrency control (`HTTP 409 version_conflict`) for multi-device sync, automatically preserving local edits via conflict copies without data loss.
+- **CLI Client**: A pure-stdlib + `cryptography`/`httpx` Python CLI (`syncforge init`, `status`, `push`, `pull`, `sync`) with `.syncforgeignore` support, local hash caching, and parallel chunk uploads.
+- **Incremental Sync & Atomic Batches**: Cursor-based delta feed (`GET /v1/namespaces/{ns}/changes?since=seq`), `Idempotency-Key` safe retries, and `SAVEPOINT` / atomic batch commits.
+- **Production-Grade Verification**: 152+ `pytest` tests covering cryptographic KATs, multi-threaded concurrency, crash/rollback atomicity, model-based fuzzing, and end-to-end server blindness.
 
 ## Architecture
 
-- **Metadata Store (`syncforge/db.py`, `syncforge/migrations/`)**: SQLite configured with `WAL` journal mode, `foreign_keys=ON`, `busy_timeout=5000`, and explicit transactions (`isolation_level=None`). Schema evolution is managed by numbered SQL migrations (`001_initial.sql`, `002_sync_core.sql`, `003_sync_protocol.sql`) applied on app startup.
-- **Blob Store (`syncforge/storage.py`)**: Pure stdlib filesystem store that streams uploads to a temp directory on the same filesystem, `fsync`s, and atomically `os.replace`s into a two-level hex-sharded directory tree (`blobs/xx/yy/<sha256>`).
-- **Concurrency Model (`syncforge/routes_sync.py`)**: Async FastAPI handlers delegate all SQLite and filesystem operations to `run_in_threadpool`, with each task opening and closing its own SQLite connection and `BEGIN IMMEDIATE` serializing writers.
+- **Server (`syncforge/`)**: Stateless FastAPI routes delegating to `run_in_threadpool` with per-task SQLite connections (`WAL` mode, `foreign_keys=ON`, `BEGIN IMMEDIATE` writer serialization) and a two-level hex-sharded `BlobStore`.
+- **Client (`syncforge_cli/`)**: Strictly isolated from server internals; maintains a local `.syncforge/state.db` for 3-way sync planning (`PULL`, `PUSH`, `ADOPT`, `CONFLICT`) and per-client rollback detection.
 
-## How to Run
+## Quick Start
+
+### 1. Install
 
 ```bash
+git clone https://github.com/rams015/SyncForge.git
 cd SyncForge
 python -m venv .venv
 # Windows: .venv\Scripts\activate
 # Linux/macOS: source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev,cli]"
+```
+
+### 2. Start the Sync Server
+
+```bash
 uvicorn syncforge.main:app --reload
 ```
 
-Open `http://127.0.0.1:8000/docs` for the interactive API documentation, and run the test suite with:
+Interactive API docs are available at `http://127.0.0.1:8000/docs`.
+
+### 3. Initialize & Sync Clients
+
+Initialize Device A (creates a new Scrypt-protected vault keyfile):
+
+```bash
+syncforge init --server http://127.0.0.1:8000 --dir ./vault-a
+syncforge sync --dir ./vault-a
+```
+
+Initialize Device B using the same vault keyfile and pull the encrypted tree:
+
+```bash
+syncforge init --server http://127.0.0.1:8000 --dir ./vault-b --from-keyfile ./vault-a/.syncforge/keyfile.json
+syncforge sync --dir ./vault-b
+```
+
+### 4. Run Tests
 
 ```bash
 pytest -q
 ```
+
+## API Routes
+
+- `GET /health` — Service health check
+- `PUT /v1/blobs/{sha256}` / `GET /v1/blobs/{sha256}` — Stream-upload/download content-addressed blobs
+- `POST /v1/blobs/missing` — Batch check for missing or corrupted blobs
+- `PUT /v1/namespaces/{ns}/files/{path}` / `GET /v1/namespaces/{ns}/files/{path}` — Versioned file commit (`409` on conflict) and state lookup
+- `GET /v1/namespaces/{ns}/history/{path}` — Paginated version history
+- `POST /v1/namespaces/{ns}/commit` — Idempotent atomic or per-item batch commit
+- `GET /v1/namespaces/{ns}/changes` / `GET /v1/namespaces/{ns}/head` — Incremental delta feed and head sequence polling
