@@ -109,6 +109,154 @@ def _row_to_file_state(path: str, file_row: sqlite3.Row, ver_row: sqlite3.Row) -
     )
 
 
+def _apply_commit(
+    conn: sqlite3.Connection,
+    namespace: str,
+    path: str,
+    req: CommitFileRequest,
+) -> CommitResult:
+    """Apply a single file commit inside an already-open write transaction."""
+    ns = validate_namespace(namespace)
+    norm_path = normalize_path(path)
+
+    conn.execute("INSERT OR IGNORE INTO namespaces (namespace) VALUES (?);", (ns,))
+
+    file_row = conn.execute(
+        """
+        SELECT id, current_version, deleted, last_seq, updated_at
+        FROM files
+        WHERE namespace = ? AND path = ?;
+        """,
+        (ns, norm_path),
+    ).fetchone()
+
+    if file_row is None:
+        current_version = 0
+        current_state: FileState | None = None
+    else:
+        current_version = int(file_row["current_version"])
+        ver_row = conn.execute(
+            """
+            SELECT version, op, blob_sha256, size_bytes, seq, created_by, created_at
+            FROM versions
+            WHERE file_id = ? AND version = ?;
+            """,
+            (file_row["id"], current_version),
+        ).fetchone()
+        assert ver_row is not None
+        current_state = _row_to_file_state(norm_path, file_row, ver_row)
+
+    if req.base_version < current_version and file_row is not None:
+        replay_row = conn.execute(
+            """
+            SELECT version, op, blob_sha256, size_bytes, seq, created_by, created_at
+            FROM versions
+            WHERE file_id = ? AND version = ?;
+            """,
+            (file_row["id"], req.base_version + 1),
+        ).fetchone()
+        if (
+            replay_row is not None
+            and replay_row["op"] == req.op
+            and replay_row["blob_sha256"] == req.blob_sha256
+            and replay_row["created_by"] == req.client_id
+            and (req.op == "delete" or int(replay_row["size_bytes"] or 0) == req.size_bytes)
+        ):
+            return CommitResult(
+                file=FileState(
+                    path=norm_path,
+                    version=int(replay_row["version"]),
+                    blob_sha256=replay_row["blob_sha256"],
+                    size_bytes=int(replay_row["size_bytes"] or 0),
+                    deleted=(replay_row["op"] == "delete"),
+                    seq=int(replay_row["seq"]),
+                    updated_at=_format_ts(str(replay_row["created_at"])),
+                ),
+                applied=False,
+                replayed=True,
+            )
+
+    if req.base_version != current_version:
+        raise VersionConflictError(
+            path=norm_path,
+            your_base_version=req.base_version,
+            current=current_state,
+        )
+
+    if (
+        req.op == "put"
+        and current_state is not None
+        and not current_state.deleted
+        and current_state.blob_sha256 == req.blob_sha256
+    ):
+        return CommitResult(file=current_state, applied=False, replayed=False)
+
+    if req.op == "delete" and (current_state is None or current_state.deleted):
+        state = current_state or FileState(
+            path=norm_path,
+            version=0,
+            blob_sha256=None,
+            size_bytes=0,
+            deleted=True,
+            seq=0,
+            updated_at=_utc_now(),
+        )
+        return CommitResult(file=state, applied=False, replayed=False)
+
+    now = _utc_now()
+    new_seq = _bump_namespace_seq(conn, ns)
+    new_version = current_version + 1
+    deleted = 1 if req.op == "delete" else 0
+    size_bytes = int(req.size_bytes) if req.op == "put" and req.size_bytes is not None else 0
+
+    if file_row is None:
+        file_id = str(uuid4())
+        conn.execute(
+            """
+            INSERT INTO files (id, namespace, path, current_version, deleted, last_seq, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (file_id, ns, norm_path, new_version, deleted, new_seq, now, now),
+        )
+    else:
+        file_id = str(file_row["id"])
+        cur = conn.execute(
+            """
+            UPDATE files
+            SET current_version = ?, deleted = ?, last_seq = ?, updated_at = ?
+            WHERE id = ? AND current_version = ?;
+            """,
+            (new_version, deleted, new_seq, now, file_id, current_version),
+        )
+        assert cur.rowcount == 1
+
+    _insert_version(
+        conn=conn,
+        file_id=file_id,
+        version=new_version,
+        blob_sha256=req.blob_sha256,
+        size_bytes=size_bytes,
+        op=req.op,
+        seq=new_seq,
+        client_id=req.client_id,
+        created_at=now,
+    )
+
+    return CommitResult(
+        file=FileState(
+            path=norm_path,
+            version=new_version,
+            blob_sha256=req.blob_sha256,
+            size_bytes=size_bytes,
+            deleted=bool(deleted),
+            seq=new_seq,
+            updated_at=now,
+        ),
+        applied=True,
+        replayed=False,
+    )
+
+
 def commit_file(
     conn: sqlite3.Connection,
     store: BlobStore,
@@ -135,151 +283,16 @@ def commit_file(
 
     _begin_immediate(conn)
     try:
-        conn.execute("INSERT OR IGNORE INTO namespaces (namespace) VALUES (?);", (ns,))
-
-        file_row = conn.execute(
-            """
-            SELECT id, current_version, deleted, last_seq, updated_at
-            FROM files
-            WHERE namespace = ? AND path = ?;
-            """,
-            (ns, norm_path),
-        ).fetchone()
-
-        if file_row is None:
-            current_version = 0
-            current_state: FileState | None = None
+        result = _apply_commit(conn, ns, norm_path, req)
+        if result.applied:
+            conn.commit()
         else:
-            current_version = int(file_row["current_version"])
-            ver_row = conn.execute(
-                """
-                SELECT version, op, blob_sha256, size_bytes, seq, created_by, created_at
-                FROM versions
-                WHERE file_id = ? AND version = ?;
-                """,
-                (file_row["id"], current_version),
-            ).fetchone()
-            assert ver_row is not None
-            current_state = _row_to_file_state(norm_path, file_row, ver_row)
-
-        if req.base_version < current_version and file_row is not None:
-            replay_row = conn.execute(
-                """
-                SELECT version, op, blob_sha256, size_bytes, seq, created_by, created_at
-                FROM versions
-                WHERE file_id = ? AND version = ?;
-                """,
-                (file_row["id"], req.base_version + 1),
-            ).fetchone()
-            if (
-                replay_row is not None
-                and replay_row["op"] == req.op
-                and replay_row["blob_sha256"] == req.blob_sha256
-                and replay_row["created_by"] == req.client_id
-                and (req.op == "delete" or int(replay_row["size_bytes"] or 0) == req.size_bytes)
-            ):
-                conn.rollback()
-                return CommitResult(
-                    file=FileState(
-                        path=norm_path,
-                        version=int(replay_row["version"]),
-                        blob_sha256=replay_row["blob_sha256"],
-                        size_bytes=int(replay_row["size_bytes"] or 0),
-                        deleted=(replay_row["op"] == "delete"),
-                        seq=int(replay_row["seq"]),
-                        updated_at=_format_ts(str(replay_row["created_at"])),
-                    ),
-                    applied=False,
-                    replayed=True,
-                )
-
-        if req.base_version != current_version:
             conn.rollback()
-            raise VersionConflictError(
-                path=norm_path,
-                your_base_version=req.base_version,
-                current=current_state,
-            )
-
-        if (
-            req.op == "put"
-            and current_state is not None
-            and not current_state.deleted
-            and current_state.blob_sha256 == req.blob_sha256
-        ):
-            conn.rollback()
-            return CommitResult(file=current_state, applied=False, replayed=False)
-
-        if req.op == "delete" and (current_state is None or current_state.deleted):
-            conn.rollback()
-            state = current_state or FileState(
-                path=norm_path,
-                version=0,
-                blob_sha256=None,
-                size_bytes=0,
-                deleted=True,
-                seq=0,
-                updated_at=_utc_now(),
-            )
-            return CommitResult(file=state, applied=False, replayed=False)
-
-        now = _utc_now()
-        new_seq = _bump_namespace_seq(conn, ns)
-        new_version = current_version + 1
-        deleted = 1 if req.op == "delete" else 0
-        size_bytes = int(req.size_bytes) if req.op == "put" and req.size_bytes is not None else 0
-
-        if file_row is None:
-            file_id = str(uuid4())
-            conn.execute(
-                """
-                INSERT INTO files (id, namespace, path, current_version, deleted, last_seq, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (file_id, ns, norm_path, new_version, deleted, new_seq, now, now),
-            )
-        else:
-            file_id = str(file_row["id"])
-            cur = conn.execute(
-                """
-                UPDATE files
-                SET current_version = ?, deleted = ?, last_seq = ?, updated_at = ?
-                WHERE id = ? AND current_version = ?;
-                """,
-                (new_version, deleted, new_seq, now, file_id, current_version),
-            )
-            assert cur.rowcount == 1
-
-        _insert_version(
-            conn=conn,
-            file_id=file_id,
-            version=new_version,
-            blob_sha256=req.blob_sha256,
-            size_bytes=size_bytes,
-            op=req.op,
-            seq=new_seq,
-            client_id=req.client_id,
-            created_at=now,
-        )
-        conn.commit()
+        return result
     except BaseException:
         if conn.in_transaction:
             conn.rollback()
         raise
-
-    return CommitResult(
-        file=FileState(
-            path=norm_path,
-            version=new_version,
-            blob_sha256=req.blob_sha256,
-            size_bytes=size_bytes,
-            deleted=bool(deleted),
-            seq=new_seq,
-            updated_at=now,
-        ),
-        applied=True,
-        replayed=False,
-    )
 
 
 def get_file(

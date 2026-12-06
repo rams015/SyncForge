@@ -9,6 +9,8 @@ from syncforge.db import apply_migrations
 from syncforge.paths import InvalidPathError
 from syncforge.routes_sync import router as sync_router
 from syncforge.storage import BlobNotFoundError, BlobStore, InvalidHashError, UploadTooLargeError
+from syncforge.sync_batch import BatchFailedError, DuplicatePathError, IdempotencyKeyReuseError
+from syncforge.sync_changes import ResyncRequiredError
 from syncforge.sync_service import (
     BlobMissingError,
     NotFoundError,
@@ -67,6 +69,34 @@ def _register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(StoreBusyError)
     async def _busy_handler(_: Request, exc: StoreBusyError) -> JSONResponse:
         return _error_response(503, "busy", str(exc), headers={"Retry-After": "1"})
+
+    @app.exception_handler(ResyncRequiredError)
+    async def _resync_handler(_: Request, exc: ResyncRequiredError) -> JSONResponse:
+        return _error_response(
+            410,
+            "resync_required",
+            str(exc),
+            since=exc.since,
+            min_valid_seq=exc.min_valid_seq,
+            head_seq=exc.head_seq,
+        )
+
+    @app.exception_handler(DuplicatePathError)
+    async def _dup_path_handler(_: Request, exc: DuplicatePathError) -> JSONResponse:
+        return _error_response(422, "duplicate_path", str(exc), path=exc.path)
+
+    @app.exception_handler(IdempotencyKeyReuseError)
+    async def _idem_reuse_handler(_: Request, exc: IdempotencyKeyReuseError) -> JSONResponse:
+        return _error_response(422, "idempotency_key_reuse", str(exc))
+
+    @app.exception_handler(BatchFailedError)
+    async def _batch_failed_handler(_: Request, exc: BatchFailedError) -> JSONResponse:
+        return _error_response(
+            409,
+            "batch_failed",
+            str(exc),
+            results=[r.model_dump() for r in exc.results],
+        )
 
     @app.exception_handler(RequestValidationError)
     async def _validation_handler(_: Request, exc: RequestValidationError) -> JSONResponse:

@@ -38,7 +38,7 @@ def assert_invariants(conn: sqlite3.Connection, store: BlobStore) -> None:
             else:
                 assert v["blob_sha256"] is None
 
-    namespaces = conn.execute("SELECT namespace, head_seq FROM namespaces;").fetchall()
+    namespaces = conn.execute("SELECT namespace, head_seq, min_valid_seq FROM namespaces;").fetchall()
     for ns in namespaces:
         seqs = [
             int(r["seq"])
@@ -54,6 +54,12 @@ def assert_invariants(conn: sqlite3.Connection, store: BlobStore) -> None:
             ).fetchall()
         ]
         head_seq = int(ns["head_seq"])
-        assert seqs == list(range(1, head_seq + 1)), (
-            f"Namespace {ns['namespace']} seqs {seqs} != 1..{head_seq}"
+        min_valid_seq = int(ns["min_valid_seq"])
+        assert all(s <= head_seq for s in seqs), (
+            f"Namespace {ns['namespace']} has seq > head_seq ({head_seq}): {seqs}"
+        )
+        post_compaction = [s for s in seqs if s > min_valid_seq]
+        assert post_compaction == list(range(min_valid_seq + 1, head_seq + 1)), (
+            f"Namespace {ns['namespace']} seqs > {min_valid_seq} {post_compaction} != "
+            f"{min_valid_seq + 1}..{head_seq}"
         )

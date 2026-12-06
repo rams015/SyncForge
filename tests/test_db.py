@@ -25,7 +25,7 @@ class TestDatabaseMigrations(unittest.TestCase):
             db_path = Path(tmpdir) / "test.db"
 
             applied_first = apply_migrations(db_path)
-            self.assertEqual(applied_first, [1, 2])
+            self.assertEqual(applied_first, [1, 2, 3])
 
             applied_second = apply_migrations(db_path)
             self.assertEqual(applied_second, [])
@@ -36,7 +36,7 @@ class TestDatabaseMigrations(unittest.TestCase):
                     row["version"]
                     for row in conn.execute("SELECT version FROM schema_version ORDER BY version;").fetchall()
                 ]
-                self.assertEqual(versions, [1, 2])
+                self.assertEqual(versions, [1, 2, 3])
 
                 tables = {
                     row["name"]
@@ -45,7 +45,7 @@ class TestDatabaseMigrations(unittest.TestCase):
                     ).fetchall()
                 }
                 self.assertTrue(
-                    {"schema_version", "blobs", "files", "versions", "namespaces"}.issubset(tables)
+                    {"schema_version", "blobs", "files", "versions", "namespaces", "idempotency_keys"}.issubset(tables)
                 )
 
                 indexes = {

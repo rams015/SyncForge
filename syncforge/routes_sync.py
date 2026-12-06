@@ -1,14 +1,27 @@
 from collections.abc import Iterator
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from syncforge.config import Settings
 from syncforge.db import connect
-from syncforge.schemas import CommitFileRequest, CommitResponse, FileState, VersionListResponse
+from syncforge.schemas import (
+    BatchCommitRequest,
+    BatchCommitResponse,
+    ChangesResponse,
+    CommitFileRequest,
+    CommitResponse,
+    FileState,
+    HeadResponse,
+    MissingBlobsRequest,
+    MissingBlobsResponse,
+    VersionListResponse,
+)
 from syncforge.storage import BlobStore
+from syncforge.sync_batch import BatchCommitOutcome, batch_commit
+from syncforge.sync_changes import find_missing_blobs, get_changes, get_head
 from syncforge.sync_service import commit_file, get_file, list_versions
 
 router = APIRouter(prefix="/v1")
@@ -192,3 +205,102 @@ async def get_file_versions(
             conn.close()
 
     return await run_in_threadpool(_run)
+
+
+@router.get("/namespaces/{ns}/changes", response_model=ChangesResponse)
+async def get_changes_route(
+    ns: str,
+    request: Request,
+    since: int = Query(default=0, ge=0),
+    limit: int = Query(default=500, ge=1, le=1000),
+) -> ChangesResponse:
+    settings = _get_settings(request)
+
+    def _run() -> ChangesResponse:
+        conn = connect(settings)
+        try:
+            return get_changes(conn, ns, since=since, limit=limit)
+        finally:
+            conn.close()
+
+    return await run_in_threadpool(_run)
+
+
+@router.get("/namespaces/{ns}/head", response_model=HeadResponse)
+async def get_head_route(ns: str, request: Request) -> HeadResponse:
+    settings = _get_settings(request)
+
+    def _run() -> HeadResponse:
+        conn = connect(settings)
+        try:
+            return get_head(conn, ns)
+        finally:
+            conn.close()
+
+    return await run_in_threadpool(_run)
+
+
+@router.post("/blobs/missing", response_model=MissingBlobsResponse)
+async def post_missing_blobs(
+    body: MissingBlobsRequest,
+    request: Request,
+) -> MissingBlobsResponse:
+    settings = _get_settings(request)
+    store = _get_store(request)
+
+    def _run() -> MissingBlobsResponse:
+        conn = connect(settings)
+        try:
+            missing = find_missing_blobs(conn, store, body.hashes)
+            return MissingBlobsResponse(missing=missing)
+        finally:
+            conn.close()
+
+    return await run_in_threadpool(_run)
+
+
+@router.post("/namespaces/{ns}/commit", response_model=BatchCommitResponse)
+async def post_batch_commit(
+    ns: str,
+    body: BatchCommitRequest,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> Response:
+    """Batch-commit file puts/deletes.
+
+    Non-atomic batches always return HTTP 200; per-item `results` carry any
+    individual conflicts or rejections. Atomic batches return HTTP 200 if all
+    items succeed, or HTTP 409 `batch_failed` with no changes applied.
+    """
+    if idempotency_key is not None and (
+        not (1 <= len(idempotency_key) <= 128)
+        or any(ord(c) < 32 or ord(c) > 126 for c in idempotency_key)
+    ):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "code": "invalid_idempotency_key",
+                    "message": "Idempotency-Key must be 1..128 printable ASCII characters",
+                }
+            },
+        )
+
+    settings = _get_settings(request)
+    store = _get_store(request)
+
+    def _run() -> BatchCommitOutcome:
+        conn = connect(settings)
+        try:
+            return batch_commit(conn, store, ns, body, idempotency_key=idempotency_key)
+        finally:
+            conn.close()
+
+    outcome = await run_in_threadpool(_run)
+    headers = {"Idempotent-Replay": "true"} if outcome.replayed else None
+    return Response(
+        content=outcome.response_json,
+        status_code=outcome.status_code,
+        media_type="application/json",
+        headers=headers,
+    )

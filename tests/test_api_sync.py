@@ -182,3 +182,24 @@ def test_oversize_blob_returns_413_and_old_routes_gone(tmp_path: Path) -> None:
             assert_invariants(conn, BlobStore(settings))
         finally:
             conn.close()
+
+
+def test_delete_missing_path_with_nonzero_base_returns_409(tmp_path: Path) -> None:
+    settings, app = _make_app(tmp_path)
+
+    with TestClient(app) as client:
+        r = client.put(
+            "/v1/namespaces/ns1/files/never-existed.txt",
+            json={"op": "delete", "base_version": 1, "client_id": "c1"},
+        )
+        assert r.status_code == 409
+        err = r.json()["error"]
+        assert err["code"] == "version_conflict"
+        assert err["your_base_version"] == 1
+        assert err["current"] is None
+
+        conn = connect(settings)
+        try:
+            assert_invariants(conn, BlobStore(settings))
+        finally:
+            conn.close()
