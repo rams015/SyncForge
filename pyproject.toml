@@ -11,6 +11,10 @@ dependencies = ["fastapi>=0.110", "uvicorn[standard]>=0.27", "python-multipart>=
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "httpx>=0.27"]
+cli = ["cryptography>=42", "httpx>=0.27"]
+
+[project.scripts]
+syncforge = "syncforge_cli.cli:main"
 
 [tool.pytest.ini_options]
 filterwarnings = [
@@ -20,4 +24,4 @@ filterwarnings = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["syncforge*"]
+include = ["syncforge*", "syncforge_cli*"]
